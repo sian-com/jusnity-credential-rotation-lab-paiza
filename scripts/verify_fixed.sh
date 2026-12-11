@@ -323,7 +323,7 @@ def check_api(label):
         mid = x.get("member_id")
         if x.get("nickname") != f"nick_lab{mid:02d}" or x.get("full_name") != f"会員{mid:04d}":
             fail(f"{label}: member {mid} nickname/full_name not as expected")
-        if x.get("password_hash") is not None or x.get("main_email") != f"member{mid:04d}@example.invalid":
+        if x.get("password_hash") != "(masked)" or x.get("main_email") != f"member{mid:04d}@example.invalid":
             fail(f"{label}: member {mid} password_hash/main_email not masked")
         if x.get("sub_email") not in (None, f"member{mid:04d}.sub@example.invalid"):
             fail(f"{label}: member {mid} sub_email not masked")

@@ -24,8 +24,9 @@ def keep(row, value):
     return value
 
 
-def to_null(row, value):
-    return None
+def mask_password(row, value):
+    # 複製先は LIKE で NOT NULL 制約も写すため、NULL ではなく固定の置換値にする
+    return "(masked)"
 
 
 def mask_name(row, value):
@@ -67,7 +68,7 @@ POLICY = {
         "phone": mask_phone,
         "main_email": mask_member_email,
         "sub_email": mask_member_sub_email,
-        "password_hash": to_null,
+        "password_hash": mask_password,
         "skill_score": keep,
         "joined_on": keep,
     },
