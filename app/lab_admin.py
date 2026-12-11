@@ -57,13 +57,22 @@ def rotate(conn, username: str) -> dict:
     ).fetchone()
     if row is None:
         die(f"unknown username: {username}")
+    # credentials.username には UNIQUE 制約が無い（rotate で同じ名前の行が増えるため）。
+    # 同じユーザー名が複数の担当者に使われていたら、どの担当者の認証情報かを決められないので止める
+    owners = conn.execute(
+        "SELECT count(DISTINCT staff_id) FROM lab_access.credentials WHERE username = %s", (username,)
+    ).fetchone()[0]
+    if owners != 1:
+        die(f"username is used by more than one staff: {username}")
     # 退職済み（在籍中でない）担当者には新しい認証情報を発行しない
     if row[1] != "active":
         die(f"staff is not active: {username}")
-    # 旧い認証情報をすべて失効させる（新しいパスワードの発行と同じトランザクション）
+    # その担当者の旧い認証情報をすべて失効させる（新しいパスワードの発行と同じトランザクション）。
+    # 失効は staff_id でも絞り、別の担当者の認証情報には触れない
     revoked = conn.execute(
-        "UPDATE lab_access.credentials SET revoked_at = now() WHERE username = %s AND revoked_at IS NULL",
-        (username,),
+        "UPDATE lab_access.credentials SET revoked_at = now() "
+        "WHERE staff_id = %s AND username = %s AND revoked_at IS NULL",
+        (row[0], username),
     ).rowcount
     password = new_password()
     conn.execute(
