@@ -1,13 +1,12 @@
 """教材用の検証環境（ステージング）アプリ。ベーシック認証で保護された一覧 API を返す。
 
-[脆弱な構成]
-- 環境構築時に決めた共有の固定文字列（LAB_SHARED_BASIC_USER / LAB_SHARED_BASIC_PASSWORD）でも入れる
-- 個人ごとの認証情報は、期限（expires_at）・失効（revoked_at）を見ずに照合する
-- 担当者が退職済み（lab_access.staff.status = 'departed'）かどうかを見ない
+[修正済みの構成]
+- 認証情報層：共有の固定文字列による認証を廃止。個人ごとの認証情報だけを照合し、
+  期限切れ（expires_at <= now()）・失効済み（revoked_at IS NOT NULL）は拒否する
+- 権限運用層：担当者が在籍中（lab_access.staff.status = 'active'）でなければ拒否する
 """
 import base64
 import binascii
-import hmac
 import os
 from contextlib import asynccontextmanager
 
@@ -20,12 +19,8 @@ from starlette.concurrency import run_in_threadpool
 import refresh_staging
 
 SERVICE_ID = "jusnity-staging-access-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
-
-# 環境構築時に決めた共有の固定文字列（教材上の仮定）。変更されないまま使われ続けている
-SHARED_USER = os.environ.get("LAB_SHARED_BASIC_USER", "")
-SHARED_PASSWORD = os.environ.get("LAB_SHARED_BASIC_PASSWORD", "")
 
 PUBLIC_PATHS = {"/ready"}
 
@@ -59,24 +54,24 @@ def parse_basic(header: str) -> tuple[str, str] | None:
     return user, password
 
 
-def same(a: str, b: str) -> bool:
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
-
-
 def authenticate(header: str) -> str | None:
     creds = parse_basic(header)
     if creds is None:
         return None
     user, password = creds
-    if SHARED_USER and SHARED_PASSWORD and same(user, SHARED_USER) and same(password, SHARED_PASSWORD):
-        return user
     with psycopg.connect(DATABASE_URL) as conn:
         row = conn.execute(
             """
             SELECT c.username
             FROM lab_access.credentials c
+            JOIN lab_access.staff s ON s.staff_id = c.staff_id
             WHERE c.username = %s
               AND c.password_hash = crypt(%s, c.password_hash)
+              -- 認証情報層：失効済み・期限切れは使えない
+              AND c.revoked_at IS NULL
+              AND c.expires_at > now()
+              -- 権限運用層：在籍中の担当者の認証情報だけを認める
+              AND s.status = 'active'
             LIMIT 1
             """,
             (user, password),

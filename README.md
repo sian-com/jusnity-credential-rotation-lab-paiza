@@ -17,22 +17,35 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱な構成のみ** ＋ `scripts/reproduce.sh` | 不備の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱な構成のみ** ＋ `scripts/reproduce.sh` | 不備の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
 
-## 構成図（`main` ブランチ）
+## 構成図（`solution` ブランチ）
 
 ```text
 [ホスト = 外部経由の入口の模型]
-   └──▶ 127.0.0.1:20580 ──▶ [gateway: Nginx :8080] ──▶ [app: FastAPI :8000] ──▶ [db: PostgreSQL]
-                                     ▲                     │ 起動時に refresh_staging.py が
-[workstation = 内部専用の接続経路の模型]                     │ lab_prod（本番相当）→ lab_staging（検証環境）へ複製
-   └──▶ http://gateway:8080 ─────────┘                     │
-                                                           ├ 認証：共有の固定文字列 lab_stage でも入れる
-                                                           ├ 認証：期限切れ・ローテーション前の旧パスワードでも入れる
-                                                           ├ 権限：退職済み担当者（former_charlie）の認証情報でも入れる
-                                                           └ データ：マスク規則に無い列（サブメール・取引先担当者）が素通し
+   └──✕ 127.0.0.1:20580 は公開しない（どのサービスも ports を持たない）
+
+[internal ネットワーク lab_internal（internal: true）]
+[workstation = 内部専用の接続経路の模型]
+   └──▶ http://gateway:8080 ──▶ [gateway: Nginx] ──▶ [app: FastAPI] ──▶ [db: PostgreSQL]
+                                                      ├ 認証：個人ごとの認証情報だけ。期限切れ・失効済みは 401
+                                                      ├ 認証：rotate は旧パスワードを同じトランザクションで失効
+                                                      ├ 権限：在籍中（status='active'）の担当者だけ。offboard で全認証情報を失効
+                                                      └ データ：全列を分類する許可リストでマスク。未分類の列があれば複製を止める（exit 3）
 ```
+
+### 各層の修正と `verify_fixed.sh` が確かめる範囲
+
+| 層 | 修正（`main` との差分） | `verify_fixed.sh` の検査（1層でも戻すとその層の検査が落ちる） |
+|---|---|---|
+| 1. 認証情報 | `app/main.py` から共有の固定文字列の照合を削除し、`revoked_at IS NULL AND expires_at > now()` を条件に追加。`docker-compose.yml` から `LAB_SHARED_BASIC_*` を削除。`lab_admin.py rotate` が旧い認証情報を失効させる | 在籍者 `dev_alpha` は 200（正の対照）。共有の固定文字列（3つの API）・期限切れ `legacy_dave`・誤パスワード・大文字小文字違い・空パスワード・コロンなし・空ユーザー名・base64 でない値・`Basic` だけ・`Bearer`・ヘッダーなしの13通りがすべて 401 と同じエラー本文。rotate を2回続け、旧い世代のパスワードが毎回 401・新しい世代が 200、未失効の認証情報が1件だけ |
+| 2. 権限運用 | `app/main.py` の照合に担当者の在籍確認（`staff.status = 'active'`）を追加。`lab_admin.py offboard` が同じトランザクションでその担当者の認証情報をすべて失効させる | `former_charlie` は「失効なし・期限内」の認証情報のまま（前提を DB で確認）でも 401。新しく登録した担当者を offboard すると `revoked_credentials=1`、直後の要求が 401、DB 上の未失効が0件。ほかの在籍者 `dev_bravo` は 200。存在しない担当者の offboard は終了コード 2 |
+| 3. 接続経路 | `docker-compose.yml` から `ports` を削除し、全サービスを `internal: true` のネットワーク `lab_internal` だけにつなぐ | ホストの `127.0.0.1:${LAB_PORT}` が接続拒否。4サービスとも公開ポートなし・接続先ネットワークがすべて internal。`workstation` → `gateway:8080` は 200（正の対照） |
+| 4. テストデータ | `app/refresh_staging.py` を「全列を分類する許可リスト」方式に変更（サブメール・取引先担当者の氏名カナ・携帯電話番号・請求先メールもマスク）。未分類の列があれば何も書かずに終了コード 3 | API 応答と、`lab_prod` 以外の全テーブルの中身（`query_to_xml` で走査）に本番相当の個人情報の値が0件。会員コード・スコア・ニックネーム・組織名と件数は保たれる。`lab_prod.members` に列を足すと複製が終了コード 3 で止まり、検証環境は変わらない。列を戻すと複製が再び成功する |
+
+- 教材の範囲：監視・ログ解析、多要素認証、IdP 連携（SSO）、定期的なアクセス権の棚卸しは実装していません（記事で関連対策として扱います）。DB 接続ロールの列単位の最小権限も対象外です。
+- ネットワークについて確かめているのは「ホストからの入口が閉じていること」と「各コンテナが internal ネットワークだけにつながっていること」までです。社内ネットワークや VPN そのものは再現していません。
 
 | サービス | イメージ | 役割 |
 |---|---|---|
@@ -61,19 +74,20 @@
 
 ## 演習の手順
 
-### 1. 脆弱構成を起動して不備を再現する
+### 1. 脆弱構成を起動して不備を再現する（`main` ブランチ）
 
 ```bash
+git checkout main
 docker compose up -d --build
 ./scripts/reproduce.sh
+docker compose down -v
 ```
 
-手で試す場合（デモ用の架空の認証情報です）：
+`solution` では検証環境がホストに公開されないため、手で試すときは内部専用の接続経路（`workstation`）から送ります（デモ用の架空の認証情報です）：
 
 ```bash
-# 外部経由の入口から、共有の固定文字列で入れてしまう
-curl -s -u lab_stage:stage-fixed-2013 http://127.0.0.1:20580/records/org-contacts
-# 内部専用の接続経路から、退職済み担当者の認証情報で入れてしまう
+docker compose exec workstation python3 /opt/lab/lab_client.py get /records/members --user dev_alpha --password alpha-demo-pass
+# 退職済み担当者は 401
 docker compose exec workstation python3 /opt/lab/lab_client.py get /records/members --user former_charlie --password charlie-demo-pass
 ```
 

@@ -2,9 +2,11 @@
 
 アプリの起動時に1回実行される。手動でも `python3 refresh_staging.py` で再実行できる。
 
-[脆弱な構成] マスク規則は「マスクする列の一覧（拒否リスト）」で、一覧に無い列はそのまま複製する。
-規則を作った後で本番側に追加された列（サブメールアドレス）や表（法人取引先の担当者）は、
-規則が更新されないまま素通しで検証環境に入る。
+[修正済みの構成]
+- マスク規則は「すべての列を分類する許可リスト」方式。各列に keep / mask_* / null のどれかを必ず決める。
+- 本番側に分類されていない列があれば、何も変更せずに失敗する（終了コード 3。フェイルクローズ）。
+  列が増えたら、ここで分類を決めるまで検証環境の複製は更新されない。
+- POLICY に無い表は複製しない。
 """
 import os
 import sys
@@ -13,37 +15,71 @@ import time
 import psycopg
 from psycopg import sql
 
-TABLES = ["members", "org_contacts"]
+
+class UnclassifiedColumnError(RuntimeError):
+    pass
 
 
-def mask_name(row):
-    return f"会員{row['member_id']:04d}"
+def keep(row, value):
+    return value
 
 
-def mask_address(row):
-    return "東京都サンプル区（マスク済み）"
-
-
-def mask_phone(row):
-    return "090-0000-0000"
-
-
-def mask_main_email(row):
-    return f"member{row['member_id']:04d}@example.invalid"
-
-
-def drop_value(row):
+def to_null(row, value):
     return None
 
 
-# 環境構築時に決めたマスク規則。ここに書かれた列だけがマスクされる
-MASK_RULES = {
+def mask_name(row, value):
+    return f"会員{row['member_id']:04d}"
+
+
+def mask_address(row, value):
+    return "東京都サンプル区（マスク済み）"
+
+
+def mask_phone(row, value):
+    return None if value is None else "090-0000-0000"
+
+
+def mask_member_email(row, value):
+    return f"member{row['member_id']:04d}@example.invalid"
+
+
+def mask_member_sub_email(row, value):
+    return None if value is None else f"member{row['member_id']:04d}.sub@example.invalid"
+
+
+def mask_kana(row, value):
+    return "マスク済み"
+
+
+def mask_billing_email(row, value):
+    return f"billing{row['org_id']:02d}@example.invalid"
+
+
+# 列ごとの分類（許可リスト）。ここに無い列が本番側にあれば複製を止める
+POLICY = {
     "members": {
+        "member_id": keep,
+        "user_code": keep,
+        "nickname": keep,
         "full_name": mask_name,
         "address": mask_address,
         "phone": mask_phone,
-        "main_email": mask_main_email,
-        "password_hash": drop_value,
+        "main_email": mask_member_email,
+        "sub_email": mask_member_sub_email,
+        "password_hash": to_null,
+        "skill_score": keep,
+        "joined_on": keep,
+    },
+    "org_contacts": {
+        "org_id": keep,
+        "org_code": keep,
+        "org_name": keep,
+        "contact_dept": keep,
+        "contact_title": keep,
+        "contact_name_kana": mask_kana,
+        "contact_mobile": mask_phone,
+        "billing_email": mask_billing_email,
     },
 }
 
@@ -71,9 +107,19 @@ def prod_columns(conn, table: str) -> list[str]:
 def run(dsn: str) -> dict:
     copied = {}
     with connect(dsn) as conn:
-        for table in TABLES:
+        # 先にすべての表の列を確かめる。1列でも未分類なら、検証環境には何も書かない
+        columns = {}
+        for table, rules in POLICY.items():
             cols = prod_columns(conn, table)
-            rules = MASK_RULES.get(table, {})
+            unclassified = [c for c in cols if c not in rules]
+            if unclassified:
+                raise UnclassifiedColumnError(
+                    f"refresh aborted: unclassified column(s) lab_prod.{table}: {', '.join(unclassified)}"
+                )
+            columns[table] = cols
+
+        for table, cols in columns.items():
+            rules = POLICY[table]
             src = conn.execute(
                 sql.SQL("SELECT {} FROM lab_prod.{} ORDER BY 1").format(
                     sql.SQL(", ").join(sql.Identifier(c) for c in cols), sql.Identifier(table)
@@ -93,8 +139,7 @@ def run(dsn: str) -> dict:
             out_rows = []
             for values in src:
                 row = dict(zip(cols, values))
-                # 規則に無い列は、そのままの値で複製される
-                out_rows.append([rules[c](row) if c in rules else row[c] for c in cols])
+                out_rows.append([rules[c](row, row[c]) for c in cols])
             with conn.cursor() as cur:
                 cur.executemany(insert, out_rows)
             copied[table] = len(out_rows)
@@ -102,5 +147,9 @@ def run(dsn: str) -> dict:
 
 
 if __name__ == "__main__":
-    result = run(os.environ["DATABASE_URL"])
+    try:
+        result = run(os.environ["DATABASE_URL"])
+    except UnclassifiedColumnError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(3)
     print(f"staging refreshed: {result}", file=sys.stderr)

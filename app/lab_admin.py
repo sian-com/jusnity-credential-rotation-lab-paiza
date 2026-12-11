@@ -7,9 +7,9 @@
 
 結果は1行の JSON で標準出力に出す。失敗したときは終了コード 2。
 
-[脆弱な構成]
-- rotate は新しいパスワードを追加するだけで、旧パスワードを無効にしない
-- offboard は担当者の状態を departed にするだけで、認証情報を無効にしない
+[修正済みの構成]
+- rotate：同じトランザクションの中で、旧い認証情報をすべて失効させてから新しいパスワードを発行する
+- offboard：担当者を departed にすると同時に、その担当者の認証情報をすべて失効させる
 """
 import json
 import os
@@ -56,14 +56,18 @@ def rotate(conn, username: str) -> dict:
     ).fetchone()
     if row is None:
         die(f"unknown username: {username}")
+    # 旧い認証情報をすべて失効させる（新しいパスワードの発行と同じトランザクション）
+    revoked = conn.execute(
+        "UPDATE lab_access.credentials SET revoked_at = now() WHERE username = %s AND revoked_at IS NULL",
+        (username,),
+    ).rowcount
     password = new_password()
-    # 新しい認証情報を追加するだけで、旧い認証情報はそのまま残る
     conn.execute(
         "INSERT INTO lab_access.credentials (staff_id, username, password_hash, expires_at) "
         "VALUES (%s, %s, crypt(%s, gen_salt('bf', 8)), now() + %s::interval)",
         (row[0], username, password, CREDENTIAL_LIFETIME),
     )
-    return {"username": username, "password": password}
+    return {"username": username, "password": password, "revoked_credentials": revoked}
 
 
 def offboard(conn, staff_code: str) -> dict:
@@ -74,8 +78,12 @@ def offboard(conn, staff_code: str) -> dict:
     ).fetchone()
     if row is None:
         die(f"unknown staff_code: {staff_code}")
-    # 担当者の状態を変えるだけで、認証情報には触れない
-    return {"staff_code": staff_code, "status": "departed"}
+    # 退職・異動と同時に、その担当者の認証情報をすべて失効させる
+    revoked = conn.execute(
+        "UPDATE lab_access.credentials SET revoked_at = now() WHERE staff_id = %s AND revoked_at IS NULL",
+        (row[0],),
+    ).rowcount
+    return {"staff_code": staff_code, "status": "departed", "revoked_credentials": revoked}
 
 
 def main(argv: list[str]) -> None:
