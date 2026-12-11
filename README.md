@@ -65,7 +65,7 @@
 
 ```bash
 docker compose up -d --build
-./scripts/reproduce.sh
+./scripts/reproduce.sh        # 4段すべての不備を再現する（./scripts/reproduce.sh 3 のように段を選ぶこともできる）
 ```
 
 手で試す場合（デモ用の架空の認証情報です）：
@@ -87,7 +87,8 @@ docker compose exec workstation python3 /opt/lab/lab_client.py get /records/memb
 `lab_admin.py` の `onboard` / `rotate` / `offboard` の呼び出し方と、JSON の出力の既存のキー（`staff_code`・`username`・`password`・`status`）は変えないでください（検証スクリプトが使います）。キーの追加は構いません。
 
 - 教材の範囲：監視・ログ解析、多要素認証、IdP 連携（SSO）、定期的なアクセス権の棚卸しは扱いません。DB 接続ロールの最小権限（Web API・複製ジョブ・運用コマンドが同じ `lab_app` ロールで動き、`lab_prod` の SELECT や `lab_access.credentials` の UPDATE までできる点）と、`workstation` から `db` に直接届くネットワーク構成も、4つの層の課題には含めていません（`solution` ではネットワークを分けています）。
-- 自分の修正を確かめるときは、`./scripts/reproduce.sh 1` 〜 `./scripts/reproduce.sh 4` で段を1つずつ実行し、どの段も `FAIL:`（不備を再現できない）で終わることを確かめてください（引数なしでは最初に再現できなかった段で止まります）。`solution` の `scripts/verify_fixed.sh` は解答の実装（`revoked_credentials` キー、マスク後の値の形式、未分類の列での終了コード 3 など）まで固定して確かめる解答専用の検査なので、正しい別解（NULL にする、別の形式でマスクする等）でも落ちることがあります。
+- 自分の修正を確かめるときは、`./scripts/reproduce.sh --check-fixed`（段を選ぶときは `./scripts/reproduce.sh --check-fixed 2` のように番号を足す）を実行してください。各段の項目を途中で止めずにすべて判定し、1件ずつ `[VULNERABLE]`（不備が残っている）・`[FIXED]`（不備を再現できない）・`[BROKEN]`（件数・会員コード・単独再実行など、壊してはいけない動きが壊れた）・`[UNDECIDABLE]`（在籍者 `dev_alpha` が 200 で入れる等の正の対照や、初期データの前提が崩れていて判定できない）を表示します。終了コードは、選んだ段の全項目が `FIXED` なら 0、`VULNERABLE` か `BROKEN` が残れば 1、判定不能があれば 3 です。一部の項目だけを直した状態（例：共有の固定文字列だけを廃止し、期限切れや rotate は未修正）は `PARTIALLY FIXED` と表示されます。
+- `--check-fixed` の合格は「この検査が送る要求では不備を再現できない」という必要条件です。修正が十分であることまでは保証しません（例：ここに無い形の認証ヘッダー、ここで調べていない符号化での個人情報の残存）。`solution` の `scripts/verify_fixed.sh` は解答の実装（`revoked_credentials` キー、マスク後の値の形式、未分類の列での終了コード 3 など）まで固定して確かめる解答専用の検査なので、正しい別解（NULL にする、別の形式でマスクする等）でも落ちることがあります。
 
 ### 3. 停止・ブランチ切り替え・答え合わせ
 
