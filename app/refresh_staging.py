@@ -32,8 +32,9 @@ def mask_main_email(row):
     return f"member{row['member_id']:04d}@example.invalid"
 
 
-def drop_value(row):
-    return None
+def mask_password(row):
+    # 複製先は LIKE で NOT NULL 制約も写すため、NULL ではなく固定の置換値にする
+    return "(masked)"
 
 
 # 環境構築時に決めたマスク規則。ここに書かれた列だけがマスクされる
@@ -43,7 +44,7 @@ MASK_RULES = {
         "address": mask_address,
         "phone": mask_phone,
         "main_email": mask_main_email,
-        "password_hash": drop_value,
+        "password_hash": mask_password,
     },
 }
 
