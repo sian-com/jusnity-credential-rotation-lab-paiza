@@ -27,6 +27,8 @@ PUBLIC_PATHS = {"/ready"}
 
 @asynccontextmanager
 async def lifespan(_app):
+    # 起動時に1回複製する。未分類の列があれば UnclassifiedColumnError でアプリの起動そのものを止める
+    # （フェイルクローズ。理由は `docker compose logs app` に出る。単独実行の refresh_staging.py は終了コード 3）
     await run_in_threadpool(refresh_staging.run, DATABASE_URL)
     yield
 

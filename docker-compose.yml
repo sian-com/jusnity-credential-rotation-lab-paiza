@@ -2,6 +2,8 @@ name: jusnity-lab-d43-solution
 
 # 接続経路層の修正：どのサービスもホスト側（外部経由の入口）にポートを公開しない。
 # すべてのサービスを internal ネットワークだけにつなぎ、内部専用の接続経路（workstation）からだけ届くようにする。
+# さらにネットワークを3つに分け、workstation -> gateway -> app -> db の順にしか届かないようにする
+# （workstation から app:8000 や db:5432 へは直接届かない）。
 
 services:
   db:
@@ -13,7 +15,7 @@ services:
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
     networks:
-      - lab_internal
+      - lab_data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_staging_db"]
       interval: 2s
@@ -29,7 +31,8 @@ services:
       db:
         condition: service_healthy
     networks:
-      - lab_internal
+      - lab_app
+      - lab_data
 
   gateway:
     image: nginx:1.27-alpine
@@ -39,7 +42,8 @@ services:
       - app
     # ports は置かない（ホスト側の入口を閉じる）
     networks:
-      - lab_internal
+      - lab_front
+      - lab_app
 
   # 内部専用の接続経路（社内端末）の模型。ここから http://gateway:8080 に届く
   workstation:
@@ -50,8 +54,15 @@ services:
     volumes:
       - ./workstation:/opt/lab:ro
     networks:
-      - lab_internal
+      - lab_front
 
 networks:
-  lab_internal:
+  # workstation と gateway だけ（内部専用の接続経路）
+  lab_front:
+    internal: true
+  # gateway と app だけ
+  lab_app:
+    internal: true
+  # app と db だけ
+  lab_data:
     internal: true

@@ -8,7 +8,7 @@
 結果は1行の JSON で標準出力に出す。失敗したときは終了コード 2。
 
 [修正済みの構成]
-- rotate：同じトランザクションの中で、旧い認証情報をすべて失効させてから新しいパスワードを発行する
+- rotate：在籍中の担当者だけが対象。同じトランザクションの中で、旧い認証情報をすべて失効させてから新しいパスワードを発行する
 - offboard：担当者を departed にすると同時に、その担当者の認証情報をすべて失効させる
 """
 import json
@@ -51,11 +51,15 @@ def onboard(conn, staff_code: str, username: str) -> dict:
 
 def rotate(conn, username: str) -> dict:
     row = conn.execute(
-        "SELECT staff_id FROM lab_access.credentials WHERE username = %s ORDER BY cred_id DESC LIMIT 1",
+        "SELECT c.staff_id, s.status FROM lab_access.credentials c JOIN lab_access.staff s USING (staff_id) "
+        "WHERE c.username = %s ORDER BY c.cred_id DESC LIMIT 1",
         (username,),
     ).fetchone()
     if row is None:
         die(f"unknown username: {username}")
+    # 退職済み（在籍中でない）担当者には新しい認証情報を発行しない
+    if row[1] != "active":
+        die(f"staff is not active: {username}")
     # 旧い認証情報をすべて失効させる（新しいパスワードの発行と同じトランザクション）
     revoked = conn.execute(
         "UPDATE lab_access.credentials SET revoked_at = now() WHERE username = %s AND revoked_at IS NULL",

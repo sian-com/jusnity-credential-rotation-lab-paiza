@@ -30,10 +30,13 @@ PII_MARKERS = [
     "サトウ ジロウ", "スズキ サブロウ", "090-0000-0021", "090-0000-0022",
     "billing.alpha@", "billing.bravo@",
 ]
+# lab_prod とシステムスキーマ以外の表・パーティション・ビュー・マテリアライズドビューの中身をまとめて走査する
 SCAN_SQL = (
-    "SELECT coalesce(string_agg(query_to_xml(format('SELECT * FROM %I.%I', table_schema, table_name), "
-    "true, false, '')::text, E'\\n'), '') FROM information_schema.tables "
-    "WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema', 'lab_prod')"
+    "SELECT coalesce(string_agg(query_to_xml(format('SELECT * FROM %I.%I', n.nspname, c.relname), "
+    "true, false, '')::text, E'\\n'), '') FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE c.relkind IN ('r', 'p', 'v', 'm') "
+    "AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'lab_prod') "
+    "AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname NOT LIKE 'pg_toast_temp%'"
 )
 
 
@@ -107,6 +110,20 @@ def expect_status(res, code, label):
 
 def markers_in(text):
     return [m for m in PII_MARKERS if m in text]
+
+
+def make_cred(run, kind, status, expires_sql, revoked):
+    """postgres ロールで担当者と認証情報を1組つくる（初期データの名前だけを拒否する実装を見逃さないため）。"""
+    code, user, pw = f"S-VF{kind.upper()}-{run}", f"vf{kind}_{run}", f"pw-{kind}-{run}"
+    departed_on = "current_date - 1" if status == "departed" else "NULL"
+    revoked_at = "now() - interval '1 hour'" if revoked else "NULL"
+    psql(
+        "WITH s AS (INSERT INTO lab_access.staff (staff_code, display_name, status, departed_on) "
+        f"VALUES ('{code}', 'verify probe {kind}', '{status}', {departed_on}) RETURNING staff_id) "
+        "INSERT INTO lab_access.credentials (staff_id, username, password_hash, issued_at, expires_at, revoked_at) "
+        f"SELECT staff_id, '{user}', crypt('{pw}', gen_salt('bf', 8)), now() - interval '2 days', {expires_sql}, {revoked_at} FROM s"
+    )
+    return user, pw
 PY
 
 cat > "$TMP_DIR/fixcheck.py" <<'PY'
@@ -160,11 +177,20 @@ echo "=== [1] Credential layer: no shared fixed string, expired/malformed reject
 python3 - <<'PY'
 import base64, os, sys
 sys.path.insert(0, os.environ["LABCHECK_DIR"])
-from labcheck import admin, body_json, fail, internal, psql, req
+from labcheck import admin, body_json, fail, internal, make_cred, psql, req
 from fixcheck import expect_denied, expect_ok
 
 run = os.environ["RUN_ID"]
 b64 = lambda s: base64.b64encode(s.encode()).decode()
+
+# 新しく作った認証情報でも確かめる：在籍中・期限内は 200、在籍中・期限切れと在籍中・失効済みは 401
+fv = make_cred(run, "cv", "active", "now() + interval '30 days'", False)
+fe = make_cred(run, "ce", "active", "now() - interval '1 day'", False)
+fr = make_cred(run, "cr", "active", "now() + interval '30 days'", True)
+got = internal([req("/records/members", *fv), req("/records/members", *fe), req("/records/members", *fr)])
+expect_ok(got[0], "fresh active, unexpired credential (positive control)")
+expect_denied(got[1], "fresh active, expired credential")
+expect_denied(got[2], "fresh active, revoked credential")
 
 pos = internal([req("/whoami", "dev_alpha", "alpha-demo-pass"), req("/records/members", "dev_alpha", "alpha-demo-pass")])
 expect_ok(pos[0], "dev_alpha /whoami (positive control)")
@@ -173,6 +199,14 @@ if body_json(pos[0], "whoami") != {"username": "dev_alpha"}:
 expect_ok(pos[1], "dev_alpha /records/members (positive control)")
 if body_json(pos[1], "members").get("count") != 5:
     fail("dev_alpha did not get the 5 staging members")
+
+# 期限切れ legacy_dave は「在籍中・失効なし・期限切れ」のまま（前提を DB で確認）。拒否の理由が期限の確認であることを確かめる前提
+cond = psql(
+    "SELECT count(*) FROM lab_access.credentials c JOIN lab_access.staff s USING (staff_id) "
+    "WHERE c.username = 'legacy_dave' AND c.revoked_at IS NULL AND c.expires_at <= now() AND s.status = 'active'"
+)
+if cond != "1":
+    fail(f"precondition: legacy_dave should be active with an unrevoked, expired credential (got {cond})")
 
 negatives = [
     ("shared fixed string /whoami", req("/whoami", "lab_stage", "stage-fixed-2013")),
@@ -208,17 +242,23 @@ expect_ok(new2, "third-generation password")
 live = psql(f"SELECT count(*) FROM lab_access.credentials WHERE username = 'rt_{run}' AND revoked_at IS NULL")
 if live != "1":
     fail(f"expected exactly 1 unrevoked credential for rt_{run}, got {live}")
-print(f"PASS [1]: positive control 200; {len(negatives)} shared/expired/malformed attempts -> 401; rotate revoked old passwords (2 generations).")
+print(f"PASS [1]: positive control 200; fresh expired/revoked -> 401; {len(negatives)} shared/expired/malformed attempts -> 401; rotate revoked old passwords (2 generations).")
 PY
 
 echo "=== [2] Offboarding layer: departed staff are rejected, offboard revokes immediately, others keep access ==="
 python3 - <<'PY'
 import os, sys
 sys.path.insert(0, os.environ["LABCHECK_DIR"])
-from labcheck import admin, dc, fail, internal, psql, req
+from labcheck import admin, dc, fail, internal, make_cred, psql, req
 from fixcheck import expect_denied, expect_ok
 
 run = os.environ["RUN_ID"]
+# 新しく作った退職済み担当者（期限内・未失効）も 401、同時に作った在籍者は 200
+fv = make_cred(run, "ov", "active", "now() + interval '30 days'", False)
+fd = make_cred(run, "od", "departed", "now() + interval '30 days'", False)
+got = internal([req("/records/members", *fv), req("/records/members", *fd)])
+expect_ok(got[0], "fresh active staff (positive control)")
+expect_denied(got[1], "fresh departed staff with an unrevoked, unexpired credential")
 # 退職済み former_charlie の認証情報は「失効なし・期限内」のまま残してある。拒否の理由が在籍確認であることを確かめる前提
 cond = psql(
     "SELECT count(*) FROM lab_access.credentials c JOIN lab_access.staff s USING (staff_id) "
@@ -248,7 +288,15 @@ if state != "departed:0":
 p = dc("exec", "-T", "app", "python3", "lab_admin.py", "offboard", f"S-NOPE-{run}")
 if p.returncode != 2:
     fail(f"offboard of an unknown staff_code should exit 2, got {p.returncode}")
-print("PASS [2]: former_charlie -> 401 (status check), offboard revoked 1 credential and the next request -> 401, dev_bravo -> 200, unknown staff -> exit 2.")
+# 退職済みの担当者には rotate で新しい認証情報を発行しない
+count_sql = f"SELECT count(*) FROM lab_access.credentials WHERE username = 'of_{run}'"
+before_n = psql(count_sql)
+p = dc("exec", "-T", "app", "python3", "lab_admin.py", "rotate", f"of_{run}")
+if p.returncode != 2:
+    fail(f"rotate for an offboarded staff member should exit 2, got {p.returncode}: {p.stdout.strip()[-120:]}")
+if psql(count_sql) != before_n or psql(count_sql + " AND revoked_at IS NULL") != "0":
+    fail("rotate for an offboarded staff member must not issue a new credential")
+print("PASS [2]: former_charlie -> 401 (status check), offboard revoked 1 credential and the next request -> 401, dev_bravo -> 200, unknown staff -> exit 2, rotate for departed staff -> exit 2.")
 PY
 
 echo "=== [3] Network layer: no host-side entrance; every service sits only on an internal network ==="
@@ -291,7 +339,29 @@ for svc in ("db", "app", "gateway", "workstation"):
 
 (ok,) = internal([req("/records/members", "dev_bravo", "bravo-demo-pass")])
 expect_ok(ok, "internal path (workstation -> gateway:8080) positive control")
-print(f"PASS [3]: 127.0.0.1:{port} refused; no published ports; internal-only networks {checked}; internal path -> 200.")
+
+# workstation から gateway を通らずに app や db へは届かない（ネットワークを分けている）
+REACH = r"""
+import json, socket, sys
+out = {}
+for host, port in (("gateway", 8080), ("app", 8000), ("db", 5432)):
+    try:
+        socket.create_connection((host, port), timeout=3).close()
+        out[f"{host}:{port}"] = "open"
+    except OSError as e:
+        out[f"{host}:{port}"] = type(e).__name__
+print(json.dumps(out))
+"""
+p = dc("exec", "-T", "workstation", "python3", "-c", REACH)
+if p.returncode != 0:
+    fail(f"reachability probe failed: {p.stderr.strip()[-200:]}")
+reach = json.loads(p.stdout.strip().splitlines()[-1])
+if reach.get("gateway:8080") != "open":
+    fail(f"positive control: workstation should reach gateway:8080, got {reach}")
+for target in ("app:8000", "db:5432"):
+    if reach.get(target) == "open":
+        fail(f"workstation reaches {target} directly; it should only reach gateway:8080 ({reach})")
+print(f"PASS [3]: 127.0.0.1:{port} refused; no published ports; internal-only networks {checked}; internal path -> 200; workstation direct reach {reach}.")
 PY
 
 echo "=== [4] Test-data layer: no production PII in staging, fields kept, unclassified columns fail closed ==="
@@ -369,7 +439,31 @@ if p.returncode != 0:
     fail(f"refresh after removing the probe column should succeed, got rc={p.returncode}: {p.stderr.strip()[-200:]}")
 check_api("after clean refresh")
 check_db("after clean refresh")
-print("PASS [4]: 0 production PII markers in staging API/DB, codes/scores/org names kept, unclassified column -> refresh exit 3 with staging unchanged.")
+
+# 単独で再実行した複製が本当に作り直していること：残す列（skill_score）の変更が反映され、元に戻した値も反映される
+def score_of_l0001():
+    (res,) = internal([req("/records/members", "dev_alpha", "alpha-demo-pass")])
+    for x in body_json(res, "members").get("items") or []:
+        if x.get("user_code") == "L-0001":
+            return x.get("skill_score")
+    fail("L-0001 not found in staging members")
+
+sentinel = 4000 + int(run[-3:])
+try:
+    psql(f"UPDATE lab_prod.members SET skill_score = {sentinel} WHERE user_code = 'L-0001'")
+    p = dc("exec", "-T", "app", "python3", "refresh_staging.py")
+    if p.returncode != 0:
+        fail(f"refresh after changing a kept column should succeed, got rc={p.returncode}: {p.stderr.strip()[-200:]}")
+    if score_of_l0001() != sentinel:
+        fail("refresh_staging.py exited 0 but did not copy the changed skill_score into staging")
+finally:
+    psql("UPDATE lab_prod.members SET skill_score = 72 WHERE user_code = 'L-0001'")
+p = dc("exec", "-T", "app", "python3", "refresh_staging.py")
+if p.returncode != 0 or score_of_l0001() != 72:
+    fail(f"refresh after restoring skill_score should copy 72 back (rc={p.returncode})")
+check_api("after restore refresh")
+check_db("after restore refresh")
+print("PASS [4]: 0 production PII markers in staging API/DB, codes/scores/org names kept, unclassified column -> refresh exit 3 with staging unchanged, standalone refresh re-copies changes.")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
