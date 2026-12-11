@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # 脆弱な構成（main）で4つの層の不備が実際に起きることを確かめる。
 # 1件でも期待と違えば終了コード 1 で止まる。
+# 引数に段の番号（1〜4）を渡すと、その段だけを実行する（例：./scripts/reproduce.sh 3）。
+# 自分の修正を層ごとに確かめるときは、各段が「再現できない（FAIL で終わる）」ことを1段ずつ見る。
 set -euo pipefail
+
+ONLY="${1:-}"
+case "$ONLY" in
+  ""|1|2|3|4) ;;
+  *) echo "usage: $0 [1|2|3|4]" >&2; exit 2 ;;
+esac
+want() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }
 
 cd "$(dirname "$0")/.."
 PORT="${LAB_PORT:-20580}"
@@ -130,6 +139,7 @@ for _ in range(60):
 fail(f"{SERVICE_ID} did not become ready via the internal path")
 PY
 
+if want 1; then
 echo "=== [1] Credential layer: shared fixed string, expired credential, and rotation that keeps the old password ==="
 python3 - <<'PY'
 import os, sys
@@ -160,7 +170,9 @@ expect_status(new, 200, "rotated new password")
 expect_status(old, 200, "old password after rotate")
 print("REPRODUCED [1]: shared fixed string (lab_stage) -> 200, expired legacy_dave -> 200, old password after rotate -> 200.")
 PY
+fi
 
+if want 2; then
 echo "=== [2] Offboarding layer: departed staff keep working credentials ==="
 python3 - <<'PY'
 import os, sys
@@ -187,7 +199,9 @@ if state != "departed:1":
 expect_status(after, 200, "credential right after offboard")
 print("REPRODUCED [2]: former_charlie (departed 2024-03-31) -> 200, offboarded staff credential still unrevoked -> 200.")
 PY
+fi
 
+if want 3; then
 echo "=== [3] Network layer: the staging app is reachable from the host-side (external) entrance ==="
 python3 - <<'PY'
 import base64, json, os, sys, urllib.error, urllib.request
@@ -220,7 +234,9 @@ if st != 200 or json.loads(body).get("count") != 5:
     fail(f"expected host entrance to serve staging members with the shared credential, got HTTP {st}")
 print(f"REPRODUCED [3]: {base} (host-side entrance) served 5 staging members with the shared credential.")
 PY
+fi
 
+if want 4; then
 echo "=== [4] Test-data layer: unmasked columns are copied into staging, including newly added ones ==="
 python3 - <<'PY'
 import os, sys
@@ -256,5 +272,10 @@ finally:
     dc("exec", "-T", "app", "python3", "refresh_staging.py")
 print(f"REPRODUCED [4]: staging holds unmasked values {leaked[:6]}..., and a newly added column was copied as-is.")
 PY
+fi
 
+if [ -n "$ONLY" ]; then
+  echo "STAGE $ONLY REPRODUCED"
+  exit 0
+fi
 echo "ALL VULNERABILITY REPRODUCTION CHECKS PASSED"
